@@ -922,7 +922,7 @@ async function startConsultation(appointmentId) {
         currentPatientId = data.patient_id;
 
         /* Keep the open consultation's patient info for reuse by
-           the diet recommendation generator. */
+           the seven-day diet plan generator. */
         window.__consultPatient = {
             name:        data.patient_name,
             age:         data.age,
@@ -1126,19 +1126,27 @@ async function startConsultation(appointmentId) {
                 </div>
                 <!-- ── END AI DISEASE RISK PREDICTION ── -->
 
-                <!-- ── DIET RECOMMENDATION ── -->
+                <!-- ── SEVEN-DAY DIET PLAN ── -->
                 <div style="margin-top:20px;background:#fff8f0;border:1px solid #f0d9b8;border-radius:10px;padding:16px;">
 
-                    <div style="font-size:13px;font-weight:700;color:#7a4a0d;margin-bottom:12px;">🥗 Diet Recommendation</div>
+                    <div style="font-size:13px;font-weight:700;color:#7a4a0d;margin-bottom:4px;">Seven-Day Diet Plan</div>
 
-                    <button id="diet-generate-btn" class="primary-btn" style="background:#7a4a0d;padding:8px 18px;font-size:13px;" onclick="generateDietRecommendation(${appointmentId})">
-                        Generate Diet Recommendation
+                    <div style="font-size:12px;color:#6b7280;line-height:1.5;margin-bottom:10px;">
+                        Builds a full seven-day plan (breakfast, morning snack, lunch, evening snack, dinner)
+                        from this consultation's patient record and the values currently entered above.
+                        Generated plans stay unapproved drafts until the doctor verifies them.
+                    </div>
+
+                    <button id="diet-plan-generate-btn" class="primary-btn"
+                            style="background:#7a4a0d;padding:8px 18px;font-size:13px;"
+                            onclick="generateSevenDayDietPlan(${appointmentId})">
+                        Generate 7-Day Diet Plan
                     </button>
 
-                    <div id="diet-recommendation-result" style="margin-top:12px;"></div>
+                    <div id="diet-plan-result" style="margin-top:12px;"></div>
 
                 </div>
-                <!-- ── END DIET RECOMMENDATION ── -->
+                <!-- ── END SEVEN-DAY DIET PLAN ── -->
 
                 <div style="margin-top:25px;display:flex;flex-direction:column;gap:12px;">
 
@@ -1701,15 +1709,8 @@ async function predictDiseaseRisk() {
 }
 
 // =====================================================
-// DIET RECOMMENDATION (Consultation page)
-// Connects to POST /api/diet/predict and maps the open
-// consultation's patient data (demographics + stored
-// lifestyle + stored medical history + live vitals +
-// clinical notes) onto the diet model input fields.
-// Fields the system never collects are filled with safe
-// default values so the diet AI can always respond.
-// Does NOT modify vitals, notes, prescriptions, labs, or
-// disease-prediction data.
+// CONSULTATION FIELD HELPERS
+// Shared by the Seven-Day Diet Plan builder.
 // =====================================================
 
 function dietField(id) {
@@ -1723,104 +1724,412 @@ function dietNum(id, fallback) {
     return isNaN(n) ? fallback : n;
 }
 
-/* Safe fallbacks for metrics the system does not collect */
-const DIET_DEFAULTS = {
-    daily_steps:          7000,
-    exercise_hours:       1.0,
-    sleep_hours:          7.0,
-    water_intake_liters:  2.5,
-    hba1c:                5.4,
-    total_cholesterol:    180,
-    ldl:                  100,
-    hdl:                  45,
-    triglycerides:        120,
-    activity_level:       'Moderate',
-    diet_preference:      'Non-Vegetarian',
-    goal:                 'Healthy_Lifestyle'
-};
+// =====================================================
+// SEVEN-DAY DIET PLAN (Consultation page)
+// Sends the open consultation's patient identifier,
+// appointment identifier, live vitals and clinical
+// diagnosis to POST /api/diet/generate, then renders the
+// returned seven-day plan.
+//
+// The server authorises the doctor, loads the patient's
+// chart from PostgreSQL and returns a DRAFT plan:
+// nothing is saved and nothing is approved.
+// Does not touch vitals, notes, prescriptions, labs or
+// disease-prediction data.
+// =====================================================
 
-/* Registration-style physical activity → diet model activity_level */
-function mapActivityLevel(value) {
-    const s = String(value || '').toLowerCase();
-    if (/low|sedentary|light/.test(s))                     return 'Low';
-    if (/high|active|vigorous|intense/.test(s))            return 'High';
-    if (/moderate/.test(s))                                return 'Moderate';
-    return '';
+const DIET_PLAN_SLOT_ORDER = ['breakfast', 'morning_snack', 'lunch', 'evening_snack', 'dinner'];
+
+function dietPlanEsc(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
 }
 
-/* Registration sleep ranges ("Less than 5", "5-6", "7-8", "More than 8") → hours */
-function mapSleepHours(value) {
-    const s = String(value == null ? '' : value).replace(/\s+/g, ' ').trim().toLowerCase();
-    if (/less than|<|under|fewer/.test(s)) return 5;
-    if (/more than|>|over|above/.test(s))  return 9;
-    const m = s.match(/(\d+)\s*[-–—]\s*(\d+)/);
-    if (m)  return (Number(m[1]) + Number(m[2])) / 2;
-    const n = parseFloat(s);
-    return isNaN(n) ? 0 : n;
+function dietPlanKcal(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.round(n) + ' kcal' : '—';
 }
 
-const EXERCISE_BY_ACTIVITY  = { 'Low': 0.5, 'Moderate': 1.0, 'High': 1.5 };
-const CALORIE_FACTOR        = { 'Low': 1.375, 'Moderate': 1.55, 'High': 1.725 };
-
-/* =====================================================
-   ALLERGY SAFETY CHECK
-   Compares the patient's recorded allergies / dietary
-   restrictions against the AI recommendation. Only flags a
-   potential conflict — it never alters the model output.
-   The doctor makes the final decision.
-   ===================================================== */
-function checkDietConflicts(recommendedFood, patientAllergies) {
-    const flags = [];
-
-    /* Normalise to lower-case tokens so partial matches work
-       (e.g. allergy "nuts" matches "almonds" / "peanuts"). */
-    const toTokens = (s) =>
-        String(s == null ? '' : s)
-            .toLowerCase()
-            .replace(/[^a-z0-9\s]+/g, ' ')
-            .split(/\s+/)
-            .map(t => t.trim())
-            .filter(t => t.length > 1);
-
-    const foodTokens  = new Set(toTokens(recommendedFood));
-    const allergyList = Array.isArray(patientAllergies) ? patientAllergies : toTokens(patientAllergies);
-
-    allergyList.forEach(allergy => {
-        const a = String(allergy == null ? '' : allergy).trim();
-        if (!a) return;
-        const aLower = a.toLowerCase();
-        const aTokens = toTokens(a);
-
-        let hit = foodTokens.has(aLower) || foodTokens.has(a);
-        if (!hit) {
-            /* Single-token allergies are matched directly; multi-token
-               allergies require every token to appear in the food text. */
-            if (aTokens.length === 1) {
-                for (const t of aTokens) if (foodTokens.has(t)) { hit = true; break; }
-            } else {
-                const foodStr = ' ' + String(recommendedFood || '').toLowerCase().replace(/[^a-z0-9\s]+/g, ' ') + ' ';
-                const partial = aTokens.filter(t => foodStr.includes(' ' + t + ' ')).length;
-                if (aTokens.length > 0 && partial === aTokens.length) hit = true;
-            }
-        }
-        /* Substring sweep for cases like "peanut" vs "peanut butter"
-           and singular/plural forms (e.g. "nuts" in "peanuts"). */
-        if (!hit && aLower.length >= 3 && String(recommendedFood || '').toLowerCase().includes(aLower)) hit = true;
-
-        if (hit) flags.push(a);
-    });
-
-    return flags;
+function dietPlanNum(value, digits) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n.toFixed(digits == null ? 0 : digits) : '—';
 }
 
-async function generateDietRecommendation(callerAppointmentId) {
+/* Only sends values the doctor can actually see in the consultation
+   window. Everything else (stored lifestyle, allergies, medical
+   history, labs) is loaded server-side from PostgreSQL. */
+function buildSevenDayConsultation() {
+    const pat = window.__consultPatient || {};
+    const consultation = {};
 
-    const box = document.getElementById('diet-recommendation-result');
+    const age = parseInt(pat.age, 10);
+    if (Number.isFinite(age) && age > 0) consultation.age = age;
+
+    const gender = String(pat.gender || '').trim();
+    if (gender) consultation.gender = gender;
+
+    const height = dietNum('v-height', 0);
+    if (height > 0) consultation.height_cm = height;
+
+    const weight = dietNum('v-weight', 0);
+    if (weight > 0) consultation.weight_kg = weight;
+
+    const systolic = dietNum('v-bp-sys', 0);
+    if (systolic > 0) consultation.systolic_bp = systolic;
+
+    const diastolic = dietNum('v-bp-dia', 0);
+    if (diastolic > 0) consultation.diastolic_bp = diastolic;
+
+    const glucose = dietNum('v-sugar', 0);
+    if (glucose > 0) consultation.fasting_glucose = glucose;
+
+    const symptoms = String(pat.symptoms || '').trim();
+    if (symptoms) consultation.symptoms = symptoms;
+
+    const diagnosis = dietField('n-diagnosis');
+    if (diagnosis) consultation.medical_history = diagnosis;
+
+    return consultation;
+}
+
+function renderSevenDayPlan(data) {
+    const pat        = window.__consultPatient || {};
+    const plan       = (data && data.plan) || {};
+    const days       = Array.isArray(plan.days) ? plan.days : [];
+    const prediction = (data && data.model_prediction) || {};
+    const context    = (data && data.patient_context) || {};
+    const sources    = (data && data.data_sources) || {};
+    const excluded   = Array.isArray(data && data.excluded_foods) ? data.excluded_foods : [];
+    const slotLabels = plan.slot_labels || {};
+    const planId     = data && data.plan_id != null ? Number(data.plan_id) : null;
+    const review     = (window.__dietPlanReview && planId != null &&
+                        Number(window.__dietPlanReview.plan_id) === planId)
+        ? window.__dietPlanReview
+        : null;
+    const decidedStatus = review ? review.status : null;
+
+    if (!days.length)
+        return '<span style="color:#c62828;font-size:13px;">⚠️ The service returned no plan days.</span>';
+
+    /* ── identity ── */
+    const identity   = (data && data.patient) || {};
+    const patientName = identity.name || pat.name || 'Patient';
+    const patientId   = identity.id != null ? identity.id : (typeof currentPatientId !== 'undefined' ? currentPatientId : null);
+    const patientAge  = pat.age != null && pat.age !== '' ? pat.age : context.age;
+    const patientSex  = pat.gender || context.gender;
+
+    /* ── summary chips ── */
+    const chip = (label, value) => value == null || value === '' ? '' : `
+        <div style="background:#fff8f0;border:1px solid #f0d9b8;border-radius:8px;padding:8px 12px;min-width:110px;">
+            <div style="font-size:10px;font-weight:700;color:#9a6a2f;text-transform:uppercase;letter-spacing:.4px;">${dietPlanEsc(label)}</div>
+            <div style="font-size:14px;font-weight:700;color:#5d3a09;margin-top:2px;">${dietPlanEsc(value)}</div>
+        </div>`;
+
+    const model       = prediction.recommended_diet || {};
+    const averageKcal = plan.daily_average && plan.daily_average.calories;
+
+    const targetChip = chip('Target / day', plan.target_calories_per_day ? dietPlanKcal(plan.target_calories_per_day) : null);
+    const avgChip    = chip('7-day average', averageKcal ? dietPlanKcal(averageKcal) : null);
+    const dietChip   = chip('Planned diet', model.value || null);
+    const adherChip  = chip('Avg. adherence', plan.average_adherence_pct != null ? dietPlanNum(plan.average_adherence_pct, 1) + '%' : null);
+
+    /* ── main table ──
+       Columns are fixed by the plan contract; every food shown comes from
+       the model response. Nothing is hardcoded. */
+    const slotLabel = (slot) => slotLabels[slot] || String(slot || '').replace(/_/g, ' ');
+
+    const itemMeta = (item) => {
+        const parts = [];
+        if (item.serving_g != null && item.serving_g !== '') parts.push(dietPlanEsc(item.serving_g) + ' g');
+        if (item.calories  != null && item.calories  !== '') parts.push(dietPlanKcal(item.calories));
+        return parts.join(' · ');
+    };
+
+    const mealCell = (meal) => {
+        const items = meal && Array.isArray(meal.items) ? meal.items : [];
+        return `
+            <td style="border-top:1px solid #f0e2cd;border-left:1px solid #f7ecdc;padding:8px 9px;vertical-align:top;">
+                ${items.length
+                    ? items.map(item => `
+                        <div style="padding:2px 0;">
+                            <div style="font-size:12px;color:#333;line-height:1.35;">${dietPlanEsc(item.food_name || 'Item')}</div>
+                            <div style="font-size:10px;color:#9a6a2f;">${itemMeta(item)}</div>
+                        </div>`).join('')
+                    : '<div style="font-size:11px;color:#aaa;">No suitable items</div>'}
+                ${meal && meal.totals ? `<div style="margin-top:5px;font-size:10px;font-weight:700;color:#7a4a0d;">${dietPlanKcal(meal.totals.calories)}</div>` : ''}
+            </td>`;
+    };
+
+    const dayRow = (day) => {
+        const bySlot = {};
+        (Array.isArray(day.meals) ? day.meals : []).forEach(meal => {
+            bySlot[String(meal.slot || '')] = meal;
+        });
+        const totals = day.totals || {};
+        return `
+            <tr>
+                <td style="border-top:1px solid #f0e2cd;padding:8px 9px;vertical-align:top;background:#fffaf2;">
+                    <div style="font-size:13px;font-weight:800;color:#5d3a09;">Day ${dietPlanEsc(day.day)}</div>
+                    ${day.day_name ? `<div style="font-size:11px;color:#9a6a2f;">${dietPlanEsc(day.day_name)}</div>` : ''}
+                    <div style="font-size:11px;font-weight:700;color:#2e7d32;margin-top:4px;">${dietPlanKcal(totals.calories)}</div>
+                    <div style="font-size:10px;color:#9a6a2f;margin-top:2px;">${dietPlanNum(totals.protein_g, 1)} g protein</div>
+                </td>
+                ${DIET_PLAN_SLOT_ORDER.map(slot => mealCell(bySlot[slot])).join('')}
+            </tr>`;
+    };
+
+    const planTable = `
+        <div style="overflow-x:auto;border:1px solid #e8d5b5;border-radius:10px;">
+            <table style="width:100%;min-width:1020px;border-collapse:collapse;background:#fffdf8;">
+                <thead>
+                    <tr style="background:#f7ead6;">
+                        <th style="text-align:left;padding:9px;font-size:11px;font-weight:800;color:#5d3a09;text-transform:uppercase;letter-spacing:.4px;border-bottom:1px solid #e8d5b5;width:96px;">Day</th>
+                        ${DIET_PLAN_SLOT_ORDER.map(slot => `
+                            <th style="text-align:left;padding:9px;font-size:11px;font-weight:800;color:#5d3a09;text-transform:uppercase;letter-spacing:.4px;border-bottom:1px solid #e8d5b5;border-left:1px solid #f7ecdc;">${dietPlanEsc(slotLabel(slot))}</th>`).join('')}
+                    </tr>
+                </thead>
+                <tbody>${days.map(dayRow).join('')}</tbody>
+            </table>
+        </div>`;
+
+    /* ── model output details ── */
+    const confPct = (entry) => {
+        if (!entry || entry.confidence == null) return null;
+        const n = Number(entry.confidence);
+        return Number.isFinite(n) ? Math.round(n * 100) + '%' : null;
+    };
+
+    const predictionCard = (label, entry) => {
+        if (!entry || entry.value == null || entry.value === '') return '';
+        const tops = Array.isArray(entry.top_3) ? entry.top_3 : [];
+        const conf = confPct(entry);
+        return `
+            <div style="background:#fffdf8;border:1px solid #f0d9b8;border-radius:8px;padding:10px 12px;">
+                <div style="font-size:10px;font-weight:700;color:#9a6a2f;text-transform:uppercase;letter-spacing:.4px;">${dietPlanEsc(label)}</div>
+                <div style="font-size:14px;font-weight:700;color:#5d3a09;margin-top:2px;">${dietPlanEsc(entry.value)}</div>
+                ${conf ? `<div style="font-size:11px;font-weight:600;color:#2e7d32;margin-top:1px;">Confidence ${dietPlanEsc(conf)}</div>` : ''}
+                ${tops.length ? `
+                    <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;">
+                        ${tops.map(t => {
+                            const p = t.probability != null && Number.isFinite(Number(t.probability))
+                                ? ' · ' + Math.round(Number(t.probability) * 100) + '%'
+                                : '';
+                            return `<span style="background:#f7ead6;color:#6b4a1e;font-size:10px;padding:2px 7px;border-radius:10px;">${dietPlanEsc(t.label)}${p}</span>`;
+                        }).join('')}
+                    </div>` : ''}
+            </div>`;
+    };
+
+    const detail = (label, value) => value == null || value === '' ? '' : `
+        <div style="background:#fffdf8;border:1px solid #f0d9b8;border-radius:8px;padding:8px 11px;">
+            <div style="font-size:10px;font-weight:700;color:#9a6a2f;text-transform:uppercase;letter-spacing:.4px;">${dietPlanEsc(label)}</div>
+            <div style="font-size:12px;font-weight:600;color:#333;margin-top:2px;line-height:1.4;">${dietPlanEsc(value)}</div>
+        </div>`;
+
+    const bmiSource = sources.bmi === 'computed' ? ' (computed)' : '';
+    const flag = (v) => v == null || v === '' ? '—' : String(v);
+    const flagsText = context.health_flags
+        ? `Diabetes ${flag(context.health_flags.diabetes)} · Hypertension ${flag(context.health_flags.hypertension)} · CVD ${flag(context.health_flags.cardiovascular_disease)}`
+        : null;
+    const listText = (v) => Array.isArray(v) ? (v.length ? v.join(', ') : 'None recorded') : (v || 'None recorded');
+
+    const contextBlock = `
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;">
+            ${detail('BMI', context.bmi != null ? context.bmi + bmiSource : null)}
+            ${detail('Height / Weight', context.height_cm != null && context.weight_kg != null ? context.height_cm + ' cm / ' + context.weight_kg + ' kg' : null)}
+            ${detail('Activity level', context.activity_level)}
+            ${detail('Diet preference', context.diet_preference)}
+            ${detail('Goal', context.goal ? String(context.goal).replace(/_/g, ' ') : null)}
+            ${detail('Calorie target', context.daily_calorie_target != null ? dietPlanKcal(context.daily_calorie_target) : null)}
+            ${detail('Allergies', listText(context.allergies))}
+            ${detail('Dietary restrictions', listText(context.dietary_restrictions))}
+            ${detail('Health flags', flagsText)}
+        </div>`;
+
+    const week = plan.week_totals || {};
+    const avg  = plan.daily_average || {};
+
+    const nutrientRow = (label, key, unit, digits) => {
+        const a = Number(avg[key]);
+        const w = Number(week[key]);
+        if (!Number.isFinite(a) && !Number.isFinite(w)) return '';
+        return `
+            <tr>
+                <td style="padding:6px 8px;border-top:1px solid #f7ecdc;font-size:11px;color:#555;">${label}</td>
+                <td style="padding:6px 8px;border-top:1px solid #f7ecdc;font-size:11px;font-weight:600;color:#333;text-align:right;white-space:nowrap;">${Number.isFinite(a) ? a.toFixed(digits) : '—'} ${unit}</td>
+                <td style="padding:6px 8px;border-top:1px solid #f7ecdc;font-size:11px;color:#333;text-align:right;white-space:nowrap;">${Number.isFinite(w) ? w.toFixed(digits) : '—'} ${unit}</td>
+            </tr>`;
+    };
+
+    const nutritionTable = `
+        <table style="width:100%;border-collapse:collapse;">
+            <thead>
+                <tr style="background:#f7ead6;">
+                    <th style="text-align:left;padding:7px 8px;font-size:10px;font-weight:700;color:#5d3a09;text-transform:uppercase;letter-spacing:.3px;">Nutrient</th>
+                    <th style="text-align:right;padding:7px 8px;font-size:10px;font-weight:700;color:#5d3a09;text-transform:uppercase;letter-spacing:.3px;">Daily avg</th>
+                    <th style="text-align:right;padding:7px 8px;font-size:10px;font-weight:700;color:#5d3a09;text-transform:uppercase;letter-spacing:.3px;">Week total</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${nutrientRow('Calories', 'calories', 'kcal', 0)}
+                ${nutrientRow('Protein',  'protein_g', 'g', 1)}
+                ${nutrientRow('Carbs',    'carbs_g',   'g', 1)}
+                ${nutrientRow('Fat',      'fat_g',     'g', 1)}
+                ${nutrientRow('Fiber',    'fiber_g',   'g', 1)}
+                ${nutrientRow('Sugar',    'sugar_g',   'g', 1)}
+                ${nutrientRow('Sodium',   'sodium_mg', 'mg', 0)}
+            </tbody>
+        </table>`;
+
+    const predictionBlock = [
+        predictionCard('Recommended diet', prediction.recommended_diet),
+        predictionCard('Recommended food', prediction.recommended_food),
+        predictionCard('Meal type',        prediction.meal_type)
+    ].filter(Boolean).join('');
+
+    const excludedLabel = (entry) => {
+        if (entry == null) return '';
+        if (typeof entry === 'string') return entry;
+        const name = entry.food_name || entry.food || entry.name || '';
+        const reasons = Array.isArray(entry.reasons)
+            ? entry.reasons.map(r => String(r).replace(/_/g, ' ')).join(', ')
+            : '';
+        return reasons ? `${name} (${reasons})` : name;
+    };
+    const excludedNames = excluded.map(excludedLabel).filter(Boolean);
+
+    const excludedBlock = excludedNames.length ? `
+        <div style="margin-top:12px;font-size:11px;color:#6b7280;line-height:1.5;">
+            Excluded by allergies / preferences: ${excludedNames.slice(0, 12).map(dietPlanEsc).join(', ')}${excludedNames.length > 12 ? ' …' : ''}
+        </div>` : '';
+
+    /* ── doctor review actions (below the whole generated plan) ── */
+    const reviewSummary = review
+        ? (decidedStatus === 'VERIFIED'
+            ? `<div style="background:#e8f5e9;border:1px solid #a5d6a7;border-radius:8px;padding:10px 12px;font-size:12px;color:#1b5e20;line-height:1.5;">
+                    <strong>✔ Diet plan verified and saved.</strong>
+                    Plan #${dietPlanEsc(planId)}${review.visit_id != null ? ' · Visit #' + dietPlanEsc(review.visit_id) : ''}.
+                    It is part of the patient's approved diet history.
+               </div>`
+            : `<div style="background:#ffebee;border:1px solid #ef9a9a;border-radius:8px;padding:10px 12px;font-size:12px;color:#b71c1c;line-height:1.5;">
+                    <strong>✖ Diet plan rejected.</strong>
+                    Plan #${dietPlanEsc(planId)} was not published to the patient's approved diet history.
+               </div>`)
+        : '';
+
+    const reviewActions = planId == null
+        ? `<div style="margin-top:14px;padding-top:12px;border-top:1px solid #f0d9b8;font-size:12px;color:#c62828;">
+                ⚠️ This plan was not assigned a draft id. Generate it again before reviewing.
+           </div>`
+        : `<div id="diet-plan-actions" style="margin-top:14px;padding-top:12px;border-top:1px solid #f0d9b8;">
+                <div style="font-size:11px;font-weight:700;color:#7a4a0d;text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px;">Doctor Review</div>
+                <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                    <button id="diet-plan-verify-btn" class="primary-btn"
+                            style="background:#2e7d32;padding:9px 16px;font-size:13px;flex:1;min-width:190px;${decidedStatus ? 'opacity:.55;cursor:not-allowed;' : ''}"
+                            ${decidedStatus ? 'disabled' : ''}
+                            onclick="verifySevenDayDietPlan(${planId})">
+                        &#x2714; Verify &amp; Save Diet Plan
+                    </button>
+                    <button id="diet-plan-reject-btn" class="primary-btn"
+                            style="background:#c62828;padding:9px 16px;font-size:13px;flex:1;min-width:170px;${decidedStatus ? 'opacity:.55;cursor:not-allowed;' : ''}"
+                            ${decidedStatus ? 'disabled' : ''}
+                            onclick="rejectSevenDayDietPlan(${planId})">
+                        &#x2716; Reject Diet Plan
+                    </button>
+                </div>
+                <div id="diet-plan-review-status" style="margin-top:10px;">${reviewSummary}</div>
+           </div>`;
+
+    const footerNote = decidedStatus === 'VERIFIED'
+        ? `This plan was verified by the doctor and is part of the patient's approved diet history.`
+        : decidedStatus === 'REJECTED'
+            ? `This plan was rejected. It has not been published to the patient's approved diet history.`
+            : `This plan is stored as an unapproved draft${planId != null ? ' (Plan #' + dietPlanEsc(planId) + ')' : ''}.
+               It is not part of the patient's approved diet history until you click Verify &amp; Save Diet Plan.`;
+
+    const badgeText = decidedStatus === 'VERIFIED'
+        ? '✔ Verified &amp; Saved'
+        : decidedStatus === 'REJECTED'
+            ? '✖ Rejected by Doctor'
+            : 'AI-Generated — Awaiting Doctor Review';
+
+    const badgeStyle = decidedStatus === 'VERIFIED'
+        ? 'background:#e8f5e9;color:#1b5e20;border:1px solid #a5d6a7;'
+        : decidedStatus === 'REJECTED'
+            ? 'background:#ffebee;color:#b71c1c;border:1px solid #ef9a9a;'
+            : 'background:#fff3e0;color:#e65100;border:1px solid #ffcc80;';
+
+    return `
+        <div style="margin-top:12px;background:#fffdf8;border:1px solid #e8d5b5;border-radius:10px;overflow:hidden;">
+
+            <!-- identity + review status -->
+            <div style="background:linear-gradient(135deg,#7a4a0d,#a0621a);padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div>
+                    <div style="font-size:14px;font-weight:800;color:#fff;">Seven-Day Diet Plan</div>
+                    <div style="font-size:12px;color:rgba(255,255,255,.9);margin-top:2px;">
+                        Patient: ${dietPlanEsc(patientName)}
+                        ${patientId != null ? ' &nbsp;·&nbsp; ID: ' + dietPlanEsc(patientId) : ''}
+                        ${patientAge ? ' &nbsp;·&nbsp; Age: ' + dietPlanEsc(patientAge) : ''}
+                        ${patientSex ? ' &nbsp;·&nbsp; ' + dietPlanEsc(patientSex) : ''}
+                    </div>
+                </div>
+                <span id="diet-plan-status-badge" style="${badgeStyle}font-weight:700;font-size:10px;padding:4px 12px;border-radius:20px;white-space:nowrap;">${badgeText}</span>
+            </div>
+
+            <div style="padding:14px 16px;">
+
+                <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+                    ${targetChip}${avgChip}${dietChip}${adherChip}
+                </div>
+
+                <!-- complete seven-day plan -->
+                ${planTable}
+
+                <!-- additional model details -->
+                <div style="margin-top:16px;">
+                    <div style="font-size:12px;font-weight:800;color:#5d3a09;text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px;">Model Output &amp; Dietary Information</div>
+
+                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;">
+
+                        <div style="background:#fff8f0;border:1px solid #f0d9b8;border-radius:10px;padding:12px;">
+                            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-bottom:10px;">
+                                ${predictionBlock || '<div style="font-size:11px;color:#888;">No model prediction details returned.</div>'}
+                            </div>
+                            ${contextBlock}
+                        </div>
+
+                        <div style="background:#fff8f0;border:1px solid #f0d9b8;border-radius:10px;padding:12px;">
+                            <div style="font-size:11px;font-weight:700;color:#7a4a0d;text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px;">Nutritional Summary</div>
+                            ${nutritionTable}
+                        </div>
+
+                    </div>
+                </div>
+
+                ${excludedBlock}
+
+                ${reviewActions}
+
+                <div id="diet-plan-footer-note" style="margin-top:12px;padding-top:10px;border-top:1px solid #f0d9b8;font-size:11px;color:#6b7280;line-height:1.55;">
+                    ${footerNote}
+                </div>
+
+            </div>
+        </div>`;
+}
+
+
+async function generateSevenDayDietPlan(callerAppointmentId) {
+
+    const box = document.getElementById('diet-plan-result');
+    const btn = document.getElementById('diet-plan-generate-btn');
     if (!box) return;
 
-    /* Guard: reject if the button's appointment no longer matches the open consultation.
-       This prevents stale results if the doctor navigates between patients quickly. */
-    if (!currentAppointmentId) {
+    /* Guard against stale buttons after switching patients */
+    if (!currentAppointmentId || !currentPatientId) {
         box.innerHTML = '<span style="color:#c62828;font-size:13px;">⚠️ No consultation is open. Start a consultation first.</span>';
         return;
     }
@@ -1828,455 +2137,230 @@ async function generateDietRecommendation(callerAppointmentId) {
         box.innerHTML = '<span style="color:#c62828;font-size:13px;">⚠️ Patient mismatch — please refresh the consultation and try again.</span>';
         return;
     }
+    if (btn && btn.disabled) return;
 
-    const pat = window.__consultPatient || {};
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Generating 7-day plan…'; }
 
-    /* Disable the button and show spinner immediately — before any async work */
-    const genBtn = document.getElementById('diet-generate-btn');
-    if (genBtn) { genBtn.disabled = true; genBtn.textContent = '⏳ Generating…'; }
     box.innerHTML = `
         <div style="display:flex;align-items:center;gap:10px;padding:10px 0;">
-            <div style="width:18px;height:18px;border:3px solid #f0d9b8;border-top-color:#7a4a0d;border-radius:50%;animation:dietSpin .7s linear infinite;"></div>
-            <span style="color:#7a4a0d;font-size:13px;font-weight:600;">Fetching patient data and generating recommendation…</span>
+            <div style="width:18px;height:18px;border:3px solid #f0d9b8;border-top-color:#7a4a0d;border-radius:50%;animation:dietPlanSpin .7s linear infinite;"></div>
+            <span style="color:#7a4a0d;font-size:13px;font-weight:600;">Authorising, loading patient data and building the seven-day plan…</span>
         </div>
-        <style>@keyframes dietSpin{to{transform:rotate(360deg)}}</style>`;
-
-    /* Stored lifestyle / medical history / vitals for this patient */
-    let dataset = null;
-    try {
-        const dRes  = await fetch(`/appointment/dataset/${currentAppointmentId}`);
-        const dData = await dRes.json();
-        if (dData && dData.success && dData.dataset) dataset = dData.dataset;
-    } catch (err) {
-        console.warn('Consultation dataset unavailable:', err);
-    }
-
-    const info  = (dataset && dataset.patient_information) || {};
-    const ls    = info.lifestyle || {};
-    const vit   = (dataset && dataset.vitals) || {};
-    const bp    = vit.blood_pressure || {};
-    const mh    = (dataset && dataset.medical_history) || {};
-    const fam   = mh.family_history || {};
-
-    /* Demographics — appointment data wins, dataset backs it up */
-    const age    = parseInt(pat.age, 10) || parseInt(info.age, 10) || 0;
-    const gender = String(pat.gender || info.gender || 'Male').trim();
-
-    if (!age) {
-        box.innerHTML = '<span style="color:#c62828;font-size:13px;">⚠️ Patient age is missing. Start the consultation again.</span>';
-        return;
-    }
-
-    /* Vitals — live form inputs win (doctor may have just updated them),
-       then the saved consultation dataset */
-    const height_cm    = dietNum('v-height', 0)    || vit.height_cm   || 0;
-    const weight_kg    = dietNum('v-weight', 0)    || vit.weight_kg   || 0;
-    const bmi          = dietNum('v-bmi', 0)       || vit.bmi         || 0;
-    const systolic_bp  = dietNum('v-bp-sys', 0)    || bp.systolic     || 0;
-    const diastolic_bp = dietNum('v-bp-dia', 0)    || bp.diastolic    || 0;
-    const blood_sugar  = dietNum('v-sugar', 0)     || vit.blood_sugar_random || 0;
-
-    if (height_cm <= 0 || weight_kg <= 0) {
-        box.innerHTML = '<span style="color:#c62828;font-size:13px;">⚠️ Enter patient height and weight in the Patient Vitals section first.</span>';
-        return;
-    }
-
-    /* Activity level + some daily habits from the stored lifestyle */
-    const activityLevel = mapActivityLevel(ls.physical_activity) || DIET_DEFAULTS.activity_level;
-    const sleepHours    = mapSleepHours(ls.sleep_hours) || DIET_DEFAULTS.sleep_hours;
-    const exerciseHours = EXERCISE_BY_ACTIVITY[activityLevel] || DIET_DEFAULTS.exercise_hours;
-
-    const female = /^f/i.test(gender);
-
-    /* Health flags: stored existing/family conditions + vitals + clinical text */
-    const existingList  = (mh.existing_diseases || []).join(' ');
-    const clinicalText  = String([
-        existingList,
-        pat.symptoms || '',
-        dietField('n-chief-complaint'),
-        dietField('n-diagnosis'),
-        dietField('n-advice')
-    ].join(' ')).toLowerCase();
-
-    const diabetes      = (blood_sugar >= 180 || fam.diabetes || /diabet|blood.sugar|sugar/.test(clinicalText))             ? 'Yes' : 'No';
-    const hypertension  = (systolic_bp >= 140 || diastolic_bp >= 90 || fam.hypertension || /hypertens|high.blood.pressure/.test(clinicalText)) ? 'Yes' : 'No';
-    const cardiovascular_disease = (fam.heart_disease || /heart|cardio/.test(clinicalText))                                  ? 'Yes' : 'No';
-
-    /* Medical history text — stored conditions + doctor's diagnosis */
-    const medicalHistory = [existingList, dietField('n-diagnosis')]
-        .map(s => String(s || '').trim())
-        .filter(Boolean)
-        .join(', ') || undefined;
-
-    /* Symptoms — appointment symptoms + chief complaint */
-    const symptoms = (pat.symptoms || (dataset && dataset.symptoms) || dietField('n-chief-complaint'))
-        ? String(pat.symptoms || (dataset && dataset.symptoms) || dietField('n-chief-complaint')).trim()
-        : undefined;
-
-    /* Daily calorie target from the Mifflin–St Jeor equation */
-    const bmr                 = 10 * weight_kg + 6.25 * height_cm - 5 * age + (female ? -161 : 5);
-    const activityFactor      = CALORIE_FACTOR[activityLevel] || 1.55;
-    let daily_calorie_target  = bmr * activityFactor;
-    if (DIET_DEFAULTS.goal === 'Weight_Loss')      daily_calorie_target -= 500;
-    else if (DIET_DEFAULTS.goal === 'Muscle_Gain') daily_calorie_target += 300;
-    daily_calorie_target = Math.max(1200, Math.round(daily_calorie_target));
-
-    /* ── Lab values — pulled from the consultation dataset lab_results when
-       available; safe defaults are used only when genuinely absent. ── */
-    const labResults        = (dataset && dataset.lab_results) || {};
-    const hba1c             = labResults.hba1c             || DIET_DEFAULTS.hba1c;
-    const total_cholesterol = labResults.total_cholesterol  || labResults.total_cholesterol_mg_dl || DIET_DEFAULTS.total_cholesterol;
-    const ldl               = labResults.ldl                || labResults.ldl_mg_dl               || DIET_DEFAULTS.ldl;
-    const hdl               = labResults.hdl                || labResults.hdl_mg_dl               || DIET_DEFAULTS.hdl;
-    const triglycerides     = labResults.triglycerides      || labResults.triglycerides_mg_dl      || DIET_DEFAULTS.triglycerides;
-
-    /* ── Diet preference, allergies, dietary restrictions ──
-       These depend on dataset which is fetched above, so they
-       are derived here after dataset is available. piSafe is
-       declared later inside the try block after the API call,
-       so we derive these values from info/ls directly. ── */
-    const rawDietPref   = String(ls.diet_quality || ls.diet || info.dietary_restrictions || '').toLowerCase();
-    const diet_preference = /vegan/.test(rawDietPref)
-        ? 'Vegan'
-        : /vegetarian|\bveg\b/.test(rawDietPref)
-            ? 'Vegetarian'
-            : DIET_DEFAULTS.diet_preference;
-
-    const _allergyList  = Array.isArray(info.allergies) ? info.allergies : [];
-    const allergiesStr  = _allergyList.length ? _allergyList.join(', ') : undefined;
-
-    const dietaryRestrictionsStr = (info.dietary_restrictions && String(info.dietary_restrictions).trim())
-        ? String(info.dietary_restrictions).trim()
-        : undefined;
-
-    /* Map the consultation data onto the diet model input fields */
-    const payload = {
-        age:                    age,
-        gender:                 gender,
-        height_cm:              height_cm,
-        weight_kg:              weight_kg,
-        bmi:                    bmi || +((weight_kg / ((height_cm / 100) * (height_cm / 100))).toFixed(1)),
-        activity_level:         activityLevel,
-        daily_steps:            DIET_DEFAULTS.daily_steps,
-        exercise_hours:         exerciseHours,
-        sleep_hours:            sleepHours,
-        water_intake_liters:    DIET_DEFAULTS.water_intake_liters,
-        diet_preference:        diet_preference,
-        diabetes:               diabetes,
-        hypertension:           hypertension,
-        cardiovascular_disease: cardiovascular_disease,
-        medical_history:        medicalHistory,
-        symptoms:               symptoms,
-        fasting_glucose:        blood_sugar || 100,
-        hba1c:                  hba1c,
-        systolic_bp:            systolic_bp,
-        diastolic_bp:           diastolic_bp,
-        total_cholesterol:      total_cholesterol,
-        ldl:                    ldl,
-        hdl:                    hdl,
-        triglycerides:          triglycerides,
-        dietary_restrictions:   dietaryRestrictionsStr,
-        allergies:              allergiesStr,
-        preferred_cuisine:      'Indian',
-        goal:                   DIET_DEFAULTS.goal,
-        daily_calorie_target:   daily_calorie_target,
-        patient_id:             currentPatientId || undefined,
-        patient_name:           pat.name || undefined
-    };
+        <style>@keyframes dietPlanSpin{to{transform:rotate(360deg)}}</style>`;
 
     try {
 
-        const res  = await fetch('/api/diet/predict', {
+        const payload = {
+            doctor_id:      doctorId || undefined,
+            patient_id:     currentPatientId,
+            appointment_id: currentAppointmentId,
+            consultation:   buildSevenDayConsultation()
+        };
+
+        const res  = await fetch('/api/diet/generate', {
             method:  'POST',
             headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
             body:    JSON.stringify(payload)
         });
 
-        const data = await res.json();
+        const data = await res.json().catch(() => null);
 
-        if (!data.success) {
-            const msg = Array.isArray(data.errors) && data.errors.length
-                ? data.errors.join('; ')
-                : (data.message || 'Unable to generate recommendation.');
-            box.innerHTML = `<span style="color:#c62828;font-size:13px;">⚠️ ${String(msg).replace(/</g, '&lt;')}</span>`;
-            if (genBtn) { genBtn.disabled = false; genBtn.textContent = 'Generate Diet Recommendation'; }
+        if (!res.ok || !data || !data.success) {
+
+            const details = data && Array.isArray(data.errors) && data.errors.length ? data.errors : [];
+            const message = (data && data.message) || `Unable to generate the seven-day plan (HTTP ${res.status}).`;
+
+            const hint = res.status === 403
+                ? 'This patient is not linked to you through an appointment.'
+                : res.status === 404
+                    ? 'The patient, doctor or appointment could not be found.'
+                    : res.status === 422
+                        ? 'Some required consultation data is missing.'
+                        : res.status === 503
+                            ? 'The diet plan service is not ready — a required model or data file is missing.'
+                            : res.status === 502
+                                ? 'The diet plan service is unreachable. Start it with: python "AI Service/diet_plan_service/app.py"'
+                                : '';
+
+            box.innerHTML = `
+                <div style="background:#fff3f3;border:1px solid #ef9a9a;border-radius:8px;padding:12px 14px;">
+                    <div style="font-size:13px;font-weight:700;color:#c62828;margin-bottom:4px;">⚠️ Could not generate the seven-day plan</div>
+                    <div style="font-size:12px;color:#444;line-height:1.5;">${dietPlanEsc(message)}</div>
+                    ${hint ? `<div style="font-size:12px;color:#7f1d1d;margin-top:6px;line-height:1.5;">${dietPlanEsc(hint)}</div>` : ''}
+                    ${details.length ? `<ul style="margin:8px 0 0 18px;padding:0;font-size:12px;color:#7f1d1d;line-height:1.6;">${details.map(d => `<li>${dietPlanEsc(d)}</li>`).join('')}</ul>` : ''}
+                </div>`;
             return;
         }
 
-        const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        const row = (label, value) => `
-            <div style="display:flex;gap:8px;padding:7px 0;border-bottom:1px dashed #e3eaf5;">
-                <span style="min-width:140px;font-size:12px;font-weight:700;color:#7a4a0d;">${label}</span>
-                <span style="font-size:12px;color:#333;line-height:1.5;word-break:break-word;">${esc(value)}</span>
-            </div>`;
+        /* Kept in memory only for display. The authoritative copy is the
+           PENDING draft stored by the backend (data.plan_id). */
+        window.__lastDietPlanResult = data;
+        window.__dietPlanReview = null;
 
-        /* Keep the pending result in memory — nothing is saved until
-           the doctor clicks "Verify & Save". */
-        window.__lastDietResult = {
-            recommended_diet:  data.recommended_diet,
-            recommended_food:  data.recommended_food,
-            meal_type:         data.meal_type
-        };
+        box.innerHTML = renderSevenDayPlan(data);
 
-        /* Allergy safety check — compare recorded allergies / dietary
-           restrictions against the recommended food. Only flags; it
-           never modifies the model output. The doctor decides. */
-        const patientAllergies = Array.isArray(info.allergies) ? info.allergies : [];
-        const dietRestrictions = info.dietary_restrictions;
-        const safetyItems      = patientAllergies.concat(
-            dietRestrictions && String(dietRestrictions).trim()
-                ? String(dietRestrictions).trim()
-                : []
-        );
-        const conflictFlags  = checkDietConflicts(data.recommended_food, safetyItems);
-        const conflictBanner = conflictFlags.length ? `
-            <div style="margin-top:12px;background:#fff3f3;border:2px solid #c62828;border-radius:8px;padding:12px 14px;">
-                <div style="font-size:13px;font-weight:700;color:#c62828;margin-bottom:4px;">⚠️ Potential allergy/dietary restriction conflict — Doctor review required.</div>
-                <div style="font-size:12px;color:#7f1d1d;line-height:1.5;">
-                    This recommendation may conflict with the following recorded
-                    ${conflictFlags.length === 1 ? 'item' : 'items'}:
-                    <b>${conflictFlags.join(', ')}</b>.
-                </div>
-            </div>` : '';
+    } catch (err) {
 
-        /* Food label lookup: fetch nutritional info for the recommended food */
-        let foodInfo = null;
-        if (data.recommended_food && String(data.recommended_food) !== 'None') {
-            try {
-                const fiRes = await fetch('/api/diet/food-info?name=' + encodeURIComponent(data.recommended_food));
-                if (fiRes.ok) { const fj = await fiRes.json(); if (fj && fj.found) foodInfo = fj.food; }
-            } catch (_) {}
-        }
-
-        const nutrientPill = (label, val, unit) =>
-            val != null
-                ? `<span style="display:inline-flex;flex-direction:column;align-items:center;background:#f0f7ff;border:1px solid #d0e4ff;border-radius:8px;padding:6px 10px;min-width:58px;">
-                       <span style="font-size:14px;font-weight:700;color:#0d47a1;">${val}</span>
-                       <span style="font-size:10px;color:#555;margin-top:1px;">${label}${unit ? ' (' + unit + ')' : ''}</span>
-                   </span>`
-                : '';
-
-        const foodInfoBlock = foodInfo ? `
-            <div style="margin-top:10px;background:#f8fbff;border:1px solid #d0e4ff;border-radius:8px;padding:10px 12px;">
-                <div style="font-size:11px;font-weight:700;color:#0d47a1;text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px;">Nutritional Profile &mdash; ${esc(foodInfo.food_name || data.recommended_food)}</div>
-                <div style="display:flex;flex-wrap:wrap;gap:8px;">
-                    ${nutrientPill('Calories', foodInfo.calories, 'kcal')}
-                    ${nutrientPill('Protein',  foodInfo.protein,  'g')}
-                    ${nutrientPill('Carbs',    foodInfo.carbs,    'g')}
-                    ${nutrientPill('Fat',      foodInfo.fat,      'g')}
-                    ${nutrientPill('Fiber',    foodInfo.fiber,    'g')}
-                    ${foodInfo.sugar  != null ? nutrientPill('Sugar',  foodInfo.sugar,  'g')  : ''}
-                    ${foodInfo.sodium != null ? nutrientPill('Sodium', foodInfo.sodium, 'mg') : ''}
-                </div>
-            </div>` : '';
-
-        const hasFood     = data.recommended_food && String(data.recommended_food) !== 'None';
-        const hasMealType = data.meal_type        && String(data.meal_type)        !== 'None';
+        console.error(err);
 
         box.innerHTML = `
-            <div style="margin-top:12px;background:#fffdf8;border:1px solid #e8d5b5;border-radius:10px;overflow:hidden;">
+            <div style="background:#fff3f3;border:1px solid #ef9a9a;border-radius:8px;padding:12px 14px;">
+                <div style="font-size:13px;font-weight:700;color:#c62828;margin-bottom:4px;">⚠️ Network error</div>
+                <div style="font-size:12px;color:#444;line-height:1.5;">${dietPlanEsc(err && err.message ? err.message : 'The request failed before a response was received.')}</div>
+            </div>`;
 
-                <!-- patient identity + status badge -->
-                <div style="background:linear-gradient(135deg,#7a4a0d,#a0621a);padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                    <div>
-                        <div style="font-size:14px;font-weight:800;color:#fff;">&#x1F957; Diet Recommendation</div>
-                        <div style="font-size:12px;color:rgba(255,255,255,.85);margin-top:2px;">
-                            ${esc(pat.name || 'Patient')}
-                            ${pat.age    ? ' &nbsp;&middot;&nbsp; Age: ' + esc(String(pat.age))    : ''}
-                            ${pat.gender ? ' &nbsp;&middot;&nbsp; ' + esc(pat.gender) : ''}
-                        </div>
-                    </div>
-                    <span style="background:#fff3e0;color:#e65100;font-weight:700;font-size:10px;padding:4px 12px;border-radius:20px;white-space:nowrap;border:1px solid #ffcc80;">AI Generated &mdash; Doctor Review Required</span>
-                </div>
-
-                <div style="padding:14px 16px;">
-
-                    <!-- Recommended diet plan -->
-                    <div style="margin-bottom:10px;">
-                        <div style="font-size:11px;font-weight:700;color:#7a4a0d;text-transform:uppercase;letter-spacing:.4px;margin-bottom:4px;">Recommended Diet Plan</div>
-                        <div style="font-size:14px;font-weight:700;color:#333;background:#fff8f0;border:1px solid #f0d9b8;border-radius:8px;padding:10px 12px;">
-                            ${esc(data.recommended_diet || '&mdash;')}
-                        </div>
-                    </div>
-
-                    <!-- Recommended food + meal type -->
-                    <div style="display:grid;grid-template-columns:${hasMealType ? '1fr 1fr' : '1fr'};gap:10px;margin-bottom:10px;">
-                        <div>
-                            <div style="font-size:11px;font-weight:700;color:#7a4a0d;text-transform:uppercase;letter-spacing:.4px;margin-bottom:4px;">Recommended Food</div>
-                            <div style="font-size:13px;font-weight:600;color:#333;background:#fff8f0;border:1px solid #f0d9b8;border-radius:8px;padding:9px 12px;">
-                                ${hasFood ? esc(data.recommended_food) : '<span style="color:#888;">&mdash;</span>'}
-                            </div>
-                        </div>
-                        ${hasMealType ? `
-                        <div>
-                            <div style="font-size:11px;font-weight:700;color:#7a4a0d;text-transform:uppercase;letter-spacing:.4px;margin-bottom:4px;">Meal Type</div>
-                            <div style="font-size:13px;font-weight:600;color:#333;background:#fff8f0;border:1px solid #f0d9b8;border-radius:8px;padding:9px 12px;">
-                                ${esc(data.meal_type)}
-                            </div>
-                        </div>` : ''}
-                    </div>
-
-                    <!-- Nutritional profile from food catalogue -->
-                    ${foodInfoBlock}
-
-                    <!-- Allergy / dietary conflict banner -->
-                    ${conflictBanner}
-
-                    <!-- Action buttons -->
-                    <div style="display:flex;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid #f0d9b8;">
-                        <button id="diet-verify-btn" class="primary-btn"
-                                style="background:#2e7d32;padding:9px 14px;font-size:13px;flex:1;"
-                                onclick="verifyDietRecommendation()">
-                            &#x2714; Verify &amp; Save
-                        </button>
-                        <button id="diet-reject-btn" class="primary-btn"
-                                style="background:#c62828;padding:9px 14px;font-size:13px;flex:1;"
-                                onclick="rejectDietRecommendation()">
-                            &#x2716; Reject Recommendation
-                        </button>
-                    </div>
-
-                </div>
-            </div>
-        `;
-    } catch (err) {
-        console.error(err);
-        const isServiceDown = err && /fetch|network|ECONNREFUSED/i.test(String(err.message || ''));
-        box.innerHTML = isServiceDown
-            ? `<div style="background:#fff3f3;border:1px solid #ef9a9a;border-radius:8px;padding:12px 14px;">
-                   <div style="font-size:13px;font-weight:700;color:#c62828;margin-bottom:4px;">⚠️ Diet AI service is not reachable</div>
-                   <div style="font-size:12px;color:#555;">Start the diet service: <code style="background:#f5f5f5;padding:2px 6px;border-radius:4px;">python "AI Service/diet/app.py"</code> then try again.</div>
-               </div>`
-            : `<span style="color:#c62828;font-size:13px;">⚠️ ${String(err.message || 'Network error').replace(/</g, '&lt;')}</span>`;
     } finally {
-        if (genBtn) { genBtn.disabled = false; genBtn.textContent = 'Generate Diet Recommendation'; }
+        if (btn) { btn.disabled = false; btn.textContent = 'Generate 7-Day Diet Plan'; }
     }
 }
 
 // =====================================================
-// DIET RECOMMENDATION REVIEW — doctor verification step
-// The recommendation is never written to the patient's
-// permanent medical record until the doctor explicitly
-// clicks "Verify & Save" (POST /api/diet/verify, which
-// stores it with verification_status = VERIFIED).
-// "Not Correct" marks the recommendation as rejected and
-// lets the doctor generate a fresh one.
-// This is completely separate from the disease-prediction
-// verification workflow.
+// SEVEN-DAY DIET PLAN REVIEW
+// Generation stores the plan as a PENDING draft. It only enters the
+// patient's approved diet history when the doctor explicitly clicks
+// "Verify & Save Diet Plan". "Reject Diet Plan" marks the draft as
+// REJECTED and never publishes it. The server resolves the patient,
+// doctor, appointment and visit from the stored draft — the browser
+// only sends the plan id and the acting doctor id.
+// Separate from the single-recommendation workflow below and from
+// disease-prediction verification.
 // =====================================================
 
-/* Locks both review buttons while a submission is in flight,
-   so an accidental double-click cannot submit twice. */
-let __dietReviewLock = false;
+let __dietPlanReviewLock = false;
 
-function lockDietReviewButtons() {
-    const v = document.getElementById('diet-verify-btn');
-    const r = document.getElementById('diet-reject-btn');
-    if (v) v.disabled = true;
-    if (r) r.disabled = true;
+function setDietPlanReviewButtonsDisabled(disabled) {
+    ['diet-plan-verify-btn', 'diet-plan-reject-btn'].forEach(id => {
+        const b = document.getElementById(id);
+        if (b) {
+            b.disabled = disabled;
+            if (disabled) b.style.opacity = '.55';
+        }
+    });
 }
 
-function dietReviewPayload(data) {
-    return {
-        appointment_id:   currentAppointmentId,
-        patient_id:       currentPatientId,
-        doctor_id:        doctorId || null,
-        recommended_diet: data.recommended_diet,
-        recommended_food: data.recommended_food,
-        meal_type:        data.meal_type
-    };
-}
+async function reviewSevenDayDietPlan(planId, status) {
 
-async function verifyDietRecommendation() {
+    const box       = document.getElementById('diet-plan-result');
+    const statusBox = document.getElementById('diet-plan-review-status');
+    const data      = window.__lastDietPlanResult;
 
-    const data = window.__lastDietResult;
-    const box  = document.getElementById('diet-recommendation-result');
-
-    if (!data) {
-        if (box) box.innerHTML = '<span style="color:#c62828;font-size:13px;">⚠️ No diet recommendation to review.</span>';
+    if (!data || data.plan_id == null || Number(data.plan_id) !== Number(planId)) {
+        if (statusBox) statusBox.innerHTML = '<div style="font-size:12px;color:#c62828;">⚠️ This is no longer the current plan draft. Generate the plan again.</div>';
         return;
     }
 
-    if (!currentAppointmentId || !currentPatientId) {
-        if (box) box.innerHTML = '<span style="color:#c62828;font-size:13px;">⚠️ No consultation selected.</span>';
+    if (!doctorId || !Number.isFinite(Number(doctorId)) || Number(doctorId) <= 0) {
+        if (statusBox) statusBox.innerHTML = '<div style="font-size:12px;color:#c62828;">⚠️ No doctor is signed in. Reload the consultation and try again.</div>';
         return;
     }
 
-    if (__dietReviewLock) return;
-    __dietReviewLock = true;
-    lockDietReviewButtons();
+    if (__dietPlanReviewLock) return;
+    __dietPlanReviewLock = true;
+    setDietPlanReviewButtonsDisabled(true);
+
+    const isVerify = status === 'VERIFIED';
+    if (statusBox) statusBox.innerHTML = `<div style="font-size:12px;color:#6b7280;">${isVerify ? 'Verifying and saving the plan…' : 'Recording the rejection…'}</div>`;
 
     try {
-        const res  = await fetch('/api/diet/review', {
+        const res = await fetch(`/api/diet/plans/${encodeURIComponent(planId)}/${isVerify ? 'verify' : 'reject'}`, {
             method:  'POST',
             headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-            body:    JSON.stringify({ ...dietReviewPayload(data), status: 'VERIFIED' })
+            body:    JSON.stringify({ doctor_id: doctorId })
         });
 
-        const result = await res.json();
-        if (!result.success) throw new Error(result.message || 'Verification failed');
+        const result = await res.json().catch(() => null);
 
-        window.__lastDietResult = null;
+        if (!res.ok || !result || !result.success)
+            throw new Error((result && result.message) || `Unable to record the review (HTTP ${res.status}).`);
 
-        if (box) box.innerHTML = `
-            <div style="margin-top:12px;background:#e8f5e9;border:1px solid #a5d6a7;border-radius:8px;padding:12px 14px;">
-                <div style="font-size:13px;font-weight:700;color:#2e7d32;margin-bottom:4px;">✔ Verified &amp; Saved</div>
-                <div style="font-size:12px;color:#444;">This diet recommendation is now part of the patient's permanent medical record.</div>
-                ${result.duplicate ? '<div style="font-size:11px;color:#888;margin-top:6px;">Already saved — duplicate submission prevented.</div>' : ''}
-            </div>`;
+        /* A new plan may have been generated while this request was in flight. */
+        if (!window.__lastDietPlanResult || Number(window.__lastDietPlanResult.plan_id) !== Number(planId))
+            return;
+
+        window.__dietPlanReview = {
+            plan_id:     Number(planId),
+            status:      result.status,
+            visit_id:    result.visit_id,
+            verified_at: result.verified_at,
+            rejected_at: result.rejected_at
+        };
+
+        const badge = document.getElementById('diet-plan-status-badge');
+        if (badge) {
+            badge.textContent = isVerify ? '✔ Verified & Saved' : '✖ Rejected by Doctor';
+            badge.setAttribute(
+                'style',
+                (isVerify
+                    ? 'background:#e8f5e9;color:#1b5e20;border:1px solid #a5d6a7;'
+                    : 'background:#ffebee;color:#b71c1c;border:1px solid #ef9a9a;') +
+                'font-weight:700;font-size:10px;padding:4px 12px;border-radius:20px;white-space:nowrap;'
+            );
+        }
+
+        const patientName = (data.patient && data.patient.name) ||
+                            (window.__consultPatient && window.__consultPatient.name) ||
+                            'the patient';
+        const when  = result.verified_at || result.rejected_at;
+        const stamp = when ? new Date(when).toLocaleString() : null;
+        const visit = result.visit_id != null ? ` · Visit #${result.visit_id}` : '';
+        const planLabel = `Plan #${planId}${visit}`;
+
+        const footerNote = document.getElementById('diet-plan-footer-note');
+        if (footerNote) {
+            footerNote.textContent = isVerify
+                ? "This plan was verified by the doctor and is part of the patient's approved diet history."
+                : "This plan was rejected. It has not been published to the patient's approved diet history.";
+        }
+
+        if (statusBox) {
+            if (isVerify) {
+                statusBox.innerHTML = `
+                    <div style="background:#e8f5e9;border:1px solid #a5d6a7;border-radius:8px;padding:12px 14px;">
+                        <div style="font-size:13px;font-weight:700;color:#2e7d32;margin-bottom:4px;">✔ Diet Plan Verified &amp; Saved</div>
+                        <div style="font-size:12px;color:#1b5e20;line-height:1.55;">
+                            ${dietPlanEsc(planLabel)} is now part of ${dietPlanEsc(patientName)}'s approved diet history.
+                            ${stamp ? `<div style="font-size:11px;color:#4e6b50;margin-top:4px;">Verified ${dietPlanEsc(stamp)}</div>` : ''}
+                            ${result.duplicate ? '<div style="font-size:11px;color:#4e6b50;margin-top:4px;">Already saved — duplicate submission prevented.</div>' : ''}
+                        </div>
+                    </div>`;
+            } else {
+                statusBox.innerHTML = `
+                    <div style="background:#ffebee;border:1px solid #ef9a9a;border-radius:8px;padding:12px 14px;">
+                        <div style="font-size:13px;font-weight:700;color:#c62828;margin-bottom:4px;">✖ Diet Plan Rejected</div>
+                        <div style="font-size:12px;color:#7f1d1d;line-height:1.55;">
+                            ${dietPlanEsc(planLabel)} was marked rejected and was <strong>not</strong> published to
+                            ${dietPlanEsc(patientName)}'s approved diet history. You can generate a new plan at any time.
+                            ${stamp ? `<div style="font-size:11px;color:#8d4a4a;margin-top:4px;">Rejected ${dietPlanEsc(stamp)}</div>` : ''}
+                            ${result.duplicate ? '<div style="font-size:11px;color:#8d4a4a;margin-top:4px;">Already rejected — duplicate submission prevented.</div>' : ''}
+                        </div>
+                    </div>`;
+            }
+        }
+
+        setDietPlanReviewButtonsDisabled(true);
+        if (box) box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
     } catch (err) {
         console.error(err);
-        if (box) box.innerHTML = `<span style="color:#c62828;font-size:13px;">⚠️ ${String(err.message || 'Verification failed').replace(/</g, '&lt;')}</span>`;
+        if (statusBox) {
+            statusBox.innerHTML = `
+                <div style="background:#fff3f3;border:1px solid #ef9a9a;border-radius:8px;padding:10px 12px;font-size:12px;color:#c62828;line-height:1.5;">
+                    ⚠️ ${dietPlanEsc(err && err.message ? err.message : 'The review could not be recorded.')}
+                </div>`;
+        }
+        /* Only re-enable when no verdict was stored for this plan. */
+        if (!window.__dietPlanReview) setDietPlanReviewButtonsDisabled(false);
     } finally {
-        __dietReviewLock = false;
+        __dietPlanReviewLock = false;
     }
 }
 
-async function rejectDietRecommendation() {
+function verifySevenDayDietPlan(planId) {
+    return reviewSevenDayDietPlan(planId, 'VERIFIED');
+}
 
-    const data = window.__lastDietResult;
-    const box  = document.getElementById('diet-recommendation-result');
-
-    if (!data) {
-        if (box) box.innerHTML = '<span style="color:#c62828;font-size:13px;">⚠️ No diet recommendation to review.</span>';
-        return;
-    }
-
-    if (!currentAppointmentId || !currentPatientId) {
-        if (box) box.innerHTML = '<span style="color:#c62828;font-size:13px;">⚠️ No consultation selected.</span>';
-        return;
-    }
-
-    if (__dietReviewLock) return;
-    __dietReviewLock = true;
-    lockDietReviewButtons();
-
-    const payload = dietReviewPayload(data);
-    payload.status = 'REJECTED';
-
-    try {
-        const res  = await fetch('/api/diet/review', {
-            method:  'POST',
-            headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-            body:    JSON.stringify({ ...payload, status: 'REJECTED' })
-        });
-
-        const result = await res.json();
-        if (!result.success) throw new Error(result.message || 'Review failed');
-
-        /* Marked rejected — clear the pending result and allow a new one */
-        window.__lastDietResult = null;
-        if (box) box.innerHTML = `
-            <div style="margin-top:12px;background:#ffebee;border:1px solid #ef9a9a;border-radius:8px;padding:12px 14px;">
-                <div style="font-size:13px;font-weight:700;color:#c62828;margin-bottom:4px;">✖ Marked as Not Correct (Rejected)</div>
-                <div style="font-size:12px;color:#444;">The recommendation was not saved. You can generate a new diet recommendation.</div>
-            </div>`;
-    } catch (err) {
-        console.error(err);
-        if (box) box.innerHTML = `<span style="color:#c62828;font-size:13px;">⚠️ ${String(err.message || 'Review failed').replace(/</g, '&lt;')}</span>`;
-    } finally {
-        __dietReviewLock = false;
-    }
+function rejectSevenDayDietPlan(planId) {
+    return reviewSevenDayDietPlan(planId, 'REJECTED');
 }
 
 // =====================================================

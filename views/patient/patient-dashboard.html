@@ -1481,7 +1481,7 @@
 
       <div style="margin-top:14px;margin-bottom:16px;">
         <div class="sec-title" style="margin:0;">Diet Recommendation</div>
-        <div style="font-size:13px;color:#888;">Your latest doctor-verified diet plan.</div>
+        <div style="font-size:13px;color:#888;">Your latest doctor-verified seven-day diet plan.</div>
       </div>
 
       <div id="dietRecommendationList"></div>
@@ -1493,7 +1493,7 @@
 
       <div style="margin-top:14px;margin-bottom:16px;">
         <div class="sec-title" style="margin:0;">Diet Recommendation History</div>
-        <div style="font-size:13px;color:#888;">All your doctor-verified diet plans, newest first.</div>
+        <div style="font-size:13px;color:#888;">All your doctor-verified seven-day diet plans, newest first.</div>
       </div>
 
       <div id="dietHistoryList"></div>
@@ -2650,6 +2650,131 @@ function goAIHistory() {
   window.location.href = userId ? `/patient/ai-history?id=${userId}` : `/patient/ai-history`;
 }
 
+/* ── SHARED DIET PLAN RENDERING ── */
+/* Fixed plan contract: these are the five meal slots returned by the
+   backend, always rendered in this order. */
+const DIET_PLAN_SLOT_ORDER  = ["breakfast", "morning_snack", "lunch", "evening_snack", "dinner"];
+const DIET_PLAN_SLOT_LABELS = ["Breakfast", "Morning Snack", "Lunch", "Evening Snack", "Dinner"];
+
+function dietEsc(value) {
+  return String(value == null ? "" : value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function dietKcal(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.round(n) + " kcal" : "—";
+}
+
+function dietGrams(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n + " g" : "";
+}
+
+function dietPlanDays(record) {
+  if (!record) return [];
+  let plan = record.plan;
+  if (typeof plan === "string") {
+    try { plan = JSON.parse(plan); } catch (e) { return []; }
+  }
+  return plan && Array.isArray(plan.days) ? plan.days : [];
+}
+
+function dietPlanTableHtml(record) {
+  const days = dietPlanDays(record);
+  if (!days.length) {
+    return '<p style="color:#888;font-size:13px;margin-top:12px;">No meal schedule is available for this plan.</p>';
+  }
+
+  const itemMeta = item => {
+    const parts = [];
+    const g = dietGrams(item.serving_g);
+    if (g) parts.push(dietEsc(g));
+    if (item.calories != null && item.calories !== "") parts.push(dietEsc(dietKcal(item.calories)));
+    return parts.join(" &middot; ");
+  };
+
+  const mealCell = meal => {
+    const items = meal && Array.isArray(meal.items) ? meal.items : [];
+    const itemsHtml = items.length
+      ? items.map(item => `
+          <div style="padding:2px 0;">
+            <div style="font-size:12px;color:#333;line-height:1.35;">${dietEsc(item.food_name || "Item")}</div>
+            <div style="font-size:10px;color:#888;">${itemMeta(item)}</div>
+          </div>`).join("")
+      : '<div style="font-size:11px;color:#aaa;">No suitable items</div>';
+
+    const total = meal && meal.totals && meal.totals.calories != null
+      ? `<div style="margin-top:5px;font-size:10px;font-weight:700;color:#0d47a1;">${dietEsc(dietKcal(meal.totals.calories))}</div>`
+      : '';
+
+    return `<td style="border-top:1px solid #e3eaf5;border-left:1px solid #eef3fa;padding:8px 9px;vertical-align:top;">${itemsHtml}${total}</td>`;
+  };
+
+  const dayRows = days.map(day => {
+    const bySlot = {};
+    (Array.isArray(day.meals) ? day.meals : []).forEach(meal => {
+      bySlot[String(meal.slot || "")] = meal;
+    });
+    const totals = day.totals || {};
+    return `
+      <tr>
+        <td style="border-top:1px solid #e3eaf5;padding:8px 9px;vertical-align:top;background:#f7faff;">
+          <div style="font-size:13px;font-weight:800;color:#0d47a1;">Day ${dietEsc(day.day)}</div>
+          ${day.day_name ? `<div style="font-size:11px;color:#888;">${dietEsc(day.day_name)}</div>` : ""}
+          ${totals.calories != null ? `<div style="font-size:11px;font-weight:700;color:#2e7d32;margin-top:4px;">${dietEsc(dietKcal(totals.calories))}</div>` : ""}
+        </td>
+        ${DIET_PLAN_SLOT_ORDER.map(slot => mealCell(bySlot[slot])).join("")}
+      </tr>`;
+  }).join("");
+
+  return `
+    <div style="overflow-x:auto;border:1px solid #e3eaf5;border-radius:10px;margin-top:12px;">
+      <table style="width:100%;min-width:980px;border-collapse:collapse;background:#fff;">
+        <thead>
+          <tr style="background:#eef5ff;">
+            <th style="text-align:left;padding:9px;font-size:11px;font-weight:800;color:#0d47a1;text-transform:uppercase;letter-spacing:.4px;border-bottom:1px solid #e3eaf5;width:96px;">Day</th>
+            ${DIET_PLAN_SLOT_LABELS.map(label => `
+              <th style="text-align:left;padding:9px;font-size:11px;font-weight:800;color:#0d47a1;text-transform:uppercase;letter-spacing:.4px;border-bottom:1px solid #e3eaf5;border-left:1px solid #eef3fa;">${label}</th>`).join("")}
+          </tr>
+        </thead>
+        <tbody>${dayRows}</tbody>
+      </table>
+    </div>`;
+}
+
+function dietPlanCardHtml(record, options) {
+  const opts = options || {};
+  const recDate    = record.created_at ? tlDate(record.created_at) : "—";
+  const verifiedAt = record.verified_at ? tlDate(record.verified_at) : null;
+  const row = (label, value) =>
+    `<div class="profile-row2"><span class="lbl">${label}</span><span class="val">${value}</span></div>`;
+
+  return `
+    <div class="p-card">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:6px;">
+        <div>
+          <div style="font-weight:700;color:#2e7d32;font-size:16px;">&#129367; ${dietEsc(opts.title || "Seven-Day Diet Plan")}</div>
+          <div style="font-size:12px;color:#888;margin-top:2px;">${dietEsc(opts.subtitle || "Doctor-verified plan prepared for you.")}</div>
+        </div>
+        <span style="background:#dcfce7;color:#166534;padding:3px 12px;border-radius:20px;font-size:12px;font-weight:700;">&#10003; Verified</span>
+      </div>
+      <hr style="margin:12px 0;border:none;border-top:1px solid #eee;">
+      ${row("Recommendation Date", dietEsc(recDate))}
+      ${row("Verification Status", '<span style="color:#166534;font-weight:700;">&#10003; Verified by doctor</span>')}
+      ${verifiedAt ? row("Verified On", dietEsc(verifiedAt)) : ""}
+      ${record.doctor_notes ? row("Doctor Notes", dietEsc(record.doctor_notes)) : ""}
+      ${dietPlanTableHtml(record)}
+      ${opts.showHistoryButton ? `
+        <div style="margin-top:14px;">
+          <button class="edit-btn" style="background:#1565c0;" onclick="showDietHistory()">View All Recommendations &#8250;</button>
+        </div>` : ""}
+    </div>`;
+}
+
 /* ── DIET RECOMMENDATION ── */
 function showDietRecommendation() {
   hideAllViews();
@@ -2664,49 +2789,23 @@ async function loadDietRecommendation() {
   box.innerHTML = '<p class="no-slots">Loading diet recommendation...</p>';
   if (!userId) { box.innerHTML = "<p>Patient not identified.</p>"; return; }
 
-  const esc = s => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
   try {
-    const res = await fetch(`/api/diet/latest/${userId}?requesterId=${userId}`);
+    /* VERIFIED-only endpoint; the backend also enforces patient ownership. */
+    const res = await fetch(`/api/diet/plans/latest/${userId}?requesterId=${userId}`);
     if (!res.ok) {
       box.innerHTML = `<p style="color:#c62828;">Unable to load diet recommendation (${res.status}).</p>`;
       return;
     }
-    const data = await res.json();
-    const r = data && data.recommendation;
 
-    if (!r || String(r.verification_status || "").toUpperCase() !== "VERIFIED") {
-      box.innerHTML = `<p>No verified diet recommendation yet. Your doctor will share one after a consultation.</p>`;
+    const data = await res.json();
+    const record = data && data.plan;
+
+    if (!record || String(record.verification_status || "").toUpperCase() !== "VERIFIED" || !dietPlanDays(record).length) {
+      box.innerHTML = `<p>No verified diet recommendation yet. Your doctor will share a seven-day plan after a consultation.</p>`;
       return;
     }
 
-    const verified = true; /* guard above already ensures VERIFIED */
-    const row = (label, value) =>
-      `<div class="profile-row2"><span class="lbl">${label}</span><span class="val">${value}</span></div>`;
-
-    const recDate    = r.recommendation_date ? tlDate(r.recommendation_date) : '—';
-    const verifiedAt = r.verified_at         ? tlDate(r.verified_at)         : null;
-
-    box.innerHTML = `
-      <div class="p-card">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:6px;">
-          <div>
-            <div style="font-weight:700;color:#2e7d32;font-size:16px;">&#129367; Recommended Diet Plan</div>
-            ${r.doctor_name ? `<div style="font-size:13px;color:#666;margin-top:2px;">Verified by Dr. ${esc(r.doctor_name)}${r.doctor_specialisation ? ' &middot; ' + esc(r.doctor_specialisation) : ''}</div>` : ''}
-          </div>
-          <span style="background:#dcfce7;color:#166534;padding:3px 12px;border-radius:20px;font-size:12px;font-weight:700;">&#10003; Verified</span>
-        </div>
-        <hr style="margin:12px 0;border:none;border-top:1px solid #eee;">
-        ${row('Recommended Diet',  esc(r.recommended_diet))}
-        ${r.recommended_food ? row('Recommended Foods', esc(r.recommended_food)) : ''}
-        ${r.meal_type        ? row('Meal Type',         esc(r.meal_type))        : ''}
-        ${row('Recommendation Date', recDate)}
-        ${verifiedAt         ? row('Verified On',       esc(verifiedAt))         : ''}
-        ${r.doctor_notes     ? row('Doctor Notes',      esc(r.doctor_notes))     : ''}
-        <div style="margin-top:14px;">
-          <button class="edit-btn" style="background:#1565c0;" onclick="showDietHistory()">View All Recommendations &#8250;</button>
-        </div>
-      </div>`;
+    box.innerHTML = dietPlanCardHtml(record, { showHistoryButton: true });
   } catch (err) {
     console.error(err);
     box.innerHTML = '<p style="color:#c62828;">Unable to load the diet recommendation.</p>';
@@ -2727,50 +2826,36 @@ async function loadDietHistory() {
   box.innerHTML = '<p class="no-slots">Loading diet recommendation history...</p>';
   if (!userId) { box.innerHTML = "<p>Patient not identified.</p>"; return; }
 
-  const esc = s => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
   try {
-    const res  = await fetch(`/api/diet/history/${userId}?requesterId=${userId}`);
+    /* VERIFIED-only endpoint; the backend enforces patient ownership and
+       returns every verified plan newest-first. */
+    const res = await fetch(`/api/diet/plans/history/${userId}?requesterId=${userId}`);
     if (!res.ok) {
       box.innerHTML = `<p style="color:#c62828;">Unable to load diet recommendation history (${res.status}).</p>`;
       return;
     }
+
     const data = await res.json();
-    /* Defensive: only render rows the backend confirmed as VERIFIED */
-    const list = (data && Array.isArray(data.recommendations) ? data.recommendations : [])
-      .filter(r => String(r.verification_status || "").toUpperCase() === "VERIFIED");
+    /* Defensive: only render plans the backend confirmed as VERIFIED. */
+    const list = (data && Array.isArray(data.plans) ? data.plans : [])
+      .filter(r => String(r.verification_status || "").toUpperCase() === "VERIFIED")
+      .slice()
+      .sort((a, b) => {
+        const aTime = new Date(a.verified_at || a.created_at || 0).getTime() || 0;
+        const bTime = new Date(b.verified_at || b.created_at || 0).getTime() || 0;
+        if (bTime !== aTime) return bTime - aTime;
+        return (Number(b.id) || 0) - (Number(a.id) || 0);
+      });
 
     if (!list.length) {
-      box.innerHTML = `<p>No verified diet recommendations yet. Your doctor will share plans after consultations.</p>`;
+      box.innerHTML = `<p>No verified diet plans yet. Your doctor will share seven-day plans after consultations.</p>`;
       return;
     }
 
-    box.innerHTML = list.map((r, i) => {
-      const recDate    = r.recommendation_date ? tlDate(r.recommendation_date) : '—';
-      const verifiedAt = r.verified_at         ? tlDate(r.verified_at)         : null;
-      const row = (label, value) =>
-        `<div class="profile-row2"><span class="lbl">${label}</span><span class="val">${value}</span></div>`;
-
-      return `
-      <div class="p-card">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:6px;">
-          <div>
-            <div style="font-weight:700;color:#2e7d32;font-size:15px;">
-              &#129367; Recommendation ${esc(String(list.length - i))}
-            </div>
-            ${r.doctor_name ? `<div style="font-size:12px;color:#888;margin-top:2px;">Verified by Dr. ${esc(r.doctor_name)}${r.doctor_specialisation ? ' &middot; ' + esc(r.doctor_specialisation) : ''}</div>` : ''}
-          </div>
-          <span style="background:#dcfce7;color:#166534;padding:3px 12px;border-radius:20px;font-size:12px;font-weight:700;">&#10003; Verified</span>
-        </div>
-        <hr style="margin:12px 0;border:none;border-top:1px solid #eee;">
-        ${row('Recommendation Date', recDate)}
-        ${row('Recommended Diet',    esc(r.recommended_diet))}
-        ${r.recommended_food ? row('Recommended Foods', esc(r.recommended_food)) : ''}
-        ${r.meal_type        ? row('Meal Type',         esc(r.meal_type))        : ''}
-        ${verifiedAt         ? row('Verified On',       esc(verifiedAt))         : ''}
-        ${r.doctor_notes     ? row('Doctor Notes',      esc(r.doctor_notes))     : ''}
-      </div>`;
-    }).join('');
+    box.innerHTML = list.map((record, i) => dietPlanCardHtml(record, {
+      title: i === 0 ? "Latest Seven-Day Diet Plan" : "Previous Seven-Day Diet Plan",
+      subtitle: "Doctor-verified plan from your consultation history."
+    })).join("");
   } catch (err) {
     console.error(err);
     box.innerHTML = '<p style="color:#c62828;">Unable to load the diet recommendation history.</p>';

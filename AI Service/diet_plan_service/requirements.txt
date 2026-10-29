@@ -1,0 +1,11 @@
+# The .pkl files were serialized with scikit-learn 1.9.0.
+# They load and predict correctly with 1.7.2 (validated against
+# food_labels.csv), which is the version pinned below.
+# Pin scikit-learn==1.9.0 instead for bit-identical probabilities.
+flask==2.3.3
+werkzeug==2.3.7
+pandas==2.3.3
+numpy==2.2.6
+scikit-learn==1.7.2
+lightgbm==4.7.0
+joblib==1.5.3
