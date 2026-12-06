@@ -125,6 +125,7 @@ app.get("/patient/verify", (req, res) => {
 /* ===========================
    SERVER
 =========================== */
-server.listen(5000, "0.0.0.0", () => {
-    console.log("Server Running on Port 5000");
+const PORT = process.env.PORT || 5000;
+server.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server Running on Port ${PORT}`);
 });

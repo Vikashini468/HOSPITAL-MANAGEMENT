@@ -78,8 +78,8 @@ FOOD_LABELS_PATH = _env_path("DIET_PLAN_FOOD_LABELS", PROJECT_ROOT / "food_label
 # ---------------------------------------------------------------------------
 # Server
 # ---------------------------------------------------------------------------
-HOST = os.environ.get("DIET_PLAN_HOST", "127.0.0.1")
-PORT = int(os.environ.get("DIET_PLAN_PORT", "5052"))
+HOST = os.environ.get("DIET_PLAN_HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT") or os.environ.get("DIET_PLAN_PORT") or "5052")
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MB is far more than a patient payload
 
 # ---------------------------------------------------------------------------

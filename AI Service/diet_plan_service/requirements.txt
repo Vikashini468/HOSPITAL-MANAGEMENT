@@ -3,6 +3,7 @@
 # food_labels.csv), which is the version pinned below.
 # Pin scikit-learn==1.9.0 instead for bit-identical probabilities.
 flask==2.3.3
+gunicorn>=21.2,<22.0
 werkzeug==2.3.7
 pandas==2.3.3
 numpy==2.2.6
